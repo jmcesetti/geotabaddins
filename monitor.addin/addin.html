@@ -259,6 +259,8 @@
         let GTB_GRUPOS_HIJOS = {};
         let FILTRO_GRUPOS = null;
         let FILTRO_GRUPOS_N = 0;
+        let FILTRO_GRUPOS_IDS = [];         // grupos elegidos (sin descendientes), para describir el filtro
+        let GTB_GRUPOS_NOMBRE = {};
         // Activos elegidos por el usuario en el mapa (selección de vehículos). null = todos.
         let FILTRO_ACTIVOS = null;
         let FILTRO_ACTIVOS_N = 0;
@@ -268,8 +270,10 @@
                 const api = ApiHelpers.getApi();
                 const raw = await api.api.call("Get", { typeName: "Group", resultsLimit: 50000 });
                 GTB_GRUPOS_HIJOS = {};
+                GTB_GRUPOS_NOMBRE = {};
                 for (const g of raw) {
                     GTB_GRUPOS_HIJOS[g.id] = (g.children || []).map(c => refId(c));
+                    if (g.name) GTB_GRUPOS_NOMBRE[g.id] = g.name;
                 }
                 initLog(`[GTB] ${raw.length} grupos`);
             } catch (err) {
@@ -302,8 +306,10 @@
             const cambio = firma !== filtro_ultimaFirma;
             filtro_ultimaFirma = firma;
             FILTRO_GRUPOS_N = ids.length;
+            FILTRO_GRUPOS_IDS = ids;
             if (ids.length === 0 || ids.includes("GroupCompanyId")) {
                 FILTRO_GRUPOS = null;
+                FILTRO_GRUPOS_IDS = [];
                 return cambio;
             }
             const set = new Set();
@@ -849,6 +855,7 @@
                 list:    svgIco('<path d="M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1"/>'),
                 refresh: svgIco('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
                 ok:      svgIco('<path d="M4 12.5l5 5L20 6.5"/>'),
+                xls:     svgIco('<path d="M12 3v12M7 10l5 5 5-5M4 20h16"/>'),
                 err:     svgIco('<path d="M6 6l12 12M18 6L6 18"/>')
             };
             const btnHtml = (ico, texto) => `${ico}<span>${texto}</span>`;
@@ -1534,12 +1541,9 @@
                 if (dashCalculando) return;
                 dashCalculando = true;
                 try {
-                    let st = calcularDashboard();
-                    for (let pase = 0; pase < 5 && zona_pendientes.size > 0; pase++) {
-                        if (pase === 0 && !cont.innerHTML) cont.innerHTML = '<div class="mon-empty">Calculando estadísticas del día...</div>';
-                        await zona_resolverPendientes();
-                        st = calcularDashboard();
-                    }
+                    const st = await calcularDashboardResuelto(() => {
+                        if (!cont.innerHTML) cont.innerHTML = '<div class="mon-empty">Calculando estadísticas del día...</div>';
+                    });
                     // El gráfico por hora crece solo al abrir el dashboard, no en cada refresco
                     cont.classList.toggle('mon-dash-primera', Object.keys(dash_prev).length === 0);
                     cont.innerHTML = htmlDashboard(st);
@@ -1552,7 +1556,19 @@
                 }
             }
 
-            function htmlDashboard(st) {
+            // Dashboard listo: resuelve las zonas pendientes y recalcula (lo usan el panel y el Excel)
+            async function calcularDashboardResuelto(alEsperar) {
+                let st = calcularDashboard();
+                for (let pase = 0; pase < 5 && zona_pendientes.size > 0; pase++) {
+                    if (pase === 0 && alEsperar) alEsperar();
+                    await zona_resolverPendientes();
+                    st = calcularDashboard();
+                }
+                return st;
+            }
+
+            // Valores derivados del dashboard, compartidos por el panel y la hoja Resumen del Excel
+            function dash_datos(st) {
                 const nC = st.operativos["Carga"].length;
                 const nD = st.operativos["Descarga"].length;
                 const nCD = st.operativos["Carga/Descarga"].length;
@@ -1575,11 +1591,11 @@
                     conEspera: z.esperas.filter(x => x > 0).length
                 }));
                 const filasEspera = zonas.filter(z => z.espera > 0).sort((a, b) => b.espera - a.espera).slice(0, 8).map(z => ({
-                    label: z.nombre, valor: z.espera, texto: fmt(z.espera),
+                    z, label: z.nombre, valor: z.espera, texto: fmt(z.espera),
                     title: `${z.nombre}: espera promedio ${fmt(z.espera)} · ${z.n} visitas (${z.conEspera} con espera) · operativo promedio ${fmt(z.oper)}`
                 }));
-                const filasVisitas = zonas.sort((a, b) => b.n - a.n).slice(0, 8).map(z => ({
-                    label: z.nombre, valor: z.n, texto: String(z.n),
+                const filasVisitas = zonas.slice().sort((a, b) => b.n - a.n).slice(0, 8).map(z => ({
+                    z, label: z.nombre, valor: z.n, texto: String(z.n),
                     title: `${z.nombre}: ${z.n} operativos · operativo promedio ${fmt(z.oper)}`
                 }));
 
@@ -1591,7 +1607,7 @@
                         const v = vehiculoPorId(id);
                         const nombre = v ? v.name : id;
                         const n = lista.filter(d => d.devId === id).length;
-                        return { label: nombre, valor: ms, texto: fmt(ms), title: `${nombre}: ${fmt(ms)} en ${que} hoy (${n})` };
+                        return { n, label: nombre, valor: ms, texto: fmt(ms), title: `${nombre}: ${fmt(ms)} en ${que} hoy (${n})` };
                     });
                 };
                 const filasDemUnidad = topUnidades(st.demoras, 'Demora');
@@ -1599,13 +1615,21 @@
 
                 // Carreteos en curso hace más tiempo
                 const filasCarreteo = vehiculos.filter(v => ESTADOS[v.estado] && ESTADOS[v.estado].cat === "carreteo").sort((a, b) => a.desde - b.desde).slice(0, 5).map(v => ({
-                    label: v.name, valor: Date.now() - v.desde, texto: fmt(Date.now() - v.desde),
+                    v, label: v.name, valor: Date.now() - v.desde, texto: fmt(Date.now() - v.desde),
                     color: ESTADOS[v.estado].color,
                     title: `${v.name}: ${etiquetaEstado(v)} hace ${fmt(Date.now() - v.desde)}${v.km != null ? ' · ' + v.km + ' km' : ''}`
                 }));
 
                 const controles = Object.values(REGLAS_GEOCERCA).map(r => r.etiqueta);
                 const sinComunicar = vehiculos.filter(v => v.communicates === false).length;
+
+                return { nC, nD, nCD, kmTotal, durDem, durSb, fmt, maximo, filasEstado, filasEspera, filasVisitas,
+                    filasDemUnidad, filasSbUnidad, filasCarreteo, controles, sinComunicar };
+            }
+
+            function htmlDashboard(st) {
+                const { nC, nD, nCD, kmTotal, durDem, durSb, fmt, maximo, filasEstado, filasEspera, filasVisitas,
+                    filasDemUnidad, filasSbUnidad, filasCarreteo, controles, sinComunicar } = dash_datos(st);
 
                 return `
                     <div class="mon-dash-head">Hoy desde las <b>00:00</b> · <b>${st.activas.size}</b> unidades con actividad de <b>${vehiculos.length}</b>
@@ -1672,6 +1696,306 @@
                 elt.querySelector("#mon-dash-btn").innerHTML = dashVisible ? btnHtml(ICO.list, 'Lista') : btnHtml(ICO.dash, 'Dashboard');
                 if (dashVisible) { dash_prev = {}; renderDashboard(); }
                 else { lista_animarEntrada = true; renderLista(vehiculos); }
+            }
+
+            // ─────────────────────────────────────────────────────────────────
+            //  ESTADO DE UNIDADES — descarga en Excel (.xlsx)
+            // ─────────────────────────────────────────────────────────────────
+            // Hoja "Resumen": el dashboard del día (mismo filtro que el dashboard: grupos y activos
+            // del mapa). Hoja "Unidades": una fila por unidad con todos los filtros del panel
+            // (además, tramo y búsqueda). ExcelJS se carga del CDN recién al primer uso.
+            const EXCELJS_URL = "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js";
+            let excel_libPromesa = null;
+
+            function excel_cargarLib() {
+                if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+                if (!excel_libPromesa) {
+                    excel_libPromesa = new Promise((resolve, reject) => {
+                        // Si la página usa un cargador AMD, el bundle se registraría ahí y no en
+                        // window: se oculta `define` mientras carga.
+                        const define = window.define;
+                        window.define = undefined;
+                        const s = document.createElement('script');
+                        s.src = EXCELJS_URL;
+                        s.onload = () => {
+                            window.define = define;
+                            if (window.ExcelJS) resolve(window.ExcelJS);
+                            else { excel_libPromesa = null; reject(new Error("ExcelJS no quedó disponible")); }
+                        };
+                        s.onerror = () => {
+                            window.define = define;
+                            excel_libPromesa = null;
+                            reject(new Error("No se pudo cargar la librería de Excel"));
+                        };
+                        document.head.appendChild(s);
+                    });
+                }
+                return excel_libPromesa;
+            }
+
+            const XL = {
+                brand: 'FF25477B', neon: 'FF0078D3', crit: 'FFE0213F', mute: 'FF5B6B82',
+                linea: 'FFDFE5EE', cabecera: 'FFF4F7FB', texto: 'FF0F1A2B'
+            };
+            const xl_argb = hex => 'FF' + hex.replace('#', '').toUpperCase();
+            // Color del estado mezclado con blanco (relleno suave de la celda)
+            const xl_tinte = (hex, k = 0.16) => {
+                const n = parseInt(hex.replace('#', ''), 16);
+                const c = [n >> 16, (n >> 8) & 255, n & 255].map(x => Math.round(255 - (255 - x) * k));
+                return 'FF' + c.map(x => x.toString(16).padStart(2, '0')).join('').toUpperCase();
+            };
+            const xl_fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+            // Excel no maneja zonas horarias: se escribe la hora local de Argentina como si fuera UTC
+            const xl_fecha = ms => ms ? new Date(ms - OFFSET_LOCAL_MS) : null;
+            const xl_dur = ms => ms == null || ms < 0 ? null : ms / 86400e3;
+            const FMT_FECHA = 'dd/mm/yyyy hh:mm';
+            const FMT_DUR = '[h]:mm';
+
+            function xl_filtroGrupos() {
+                if (!FILTRO_GRUPOS) return 'Toda la empresa';
+                return FILTRO_GRUPOS_IDS.map(id => GTB_GRUPOS_NOMBRE[id] || id).join(', ');
+            }
+
+            // Título de la hoja: nombre en grande y una línea de contexto
+            function xl_titulo(ws, titulo, subtitulo, columnas) {
+                ws.addRow([titulo]).font = { bold: true, size: 14, color: { argb: XL.brand } };
+                ws.mergeCells(1, 1, 1, columnas);
+                ws.addRow([subtitulo]).font = { size: 10, color: { argb: XL.mute } };
+                ws.mergeCells(2, 1, 2, columnas);
+            }
+
+            function xl_cabecera(row) {
+                row.eachCell(c => {
+                    c.font = { bold: true, size: 10, color: { argb: XL.texto } };
+                    c.fill = xl_fill(XL.cabecera);
+                    c.border = { bottom: { style: 'thin', color: { argb: XL.neon } } };
+                    c.alignment = { vertical: 'middle', wrapText: true };
+                });
+            }
+
+            function xl_lineaInferior(row) {
+                row.eachCell({ includeEmpty: true }, c => { c.border = { bottom: { style: 'hair', color: { argb: XL.linea } } }; });
+            }
+
+            function hojaResumen(wb, st, ahora) {
+                const d = dash_datos(st);
+                const ws = wb.addWorksheet('Resumen', { properties: { tabColor: { argb: XL.brand } }, views: [{ showGridLines: false }] });
+                ws.columns = [{ width: 36 }, { width: 14 }, { width: 14 }, { width: 14 }, { width: 14 }, { width: 44 }];
+                const COLS = 6;
+                xl_titulo(ws, 'Monitor Cesetti · Estado de Unidades',
+                    `Estadísticas del día desde las 00:00 · generado ${formatHora(ahora)}`, COLS);
+
+                const seccion = titulo => {
+                    ws.addRow([]);
+                    const row = ws.addRow([titulo.toUpperCase()]);
+                    ws.mergeCells(row.number, 1, row.number, COLS);
+                    row.getCell(1).font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+                    row.getCell(1).fill = xl_fill(XL.brand);
+                };
+                // filas: arrays de valores; fmts: numFmt por columna (null = general)
+                const tabla = (cabeceras, filas, fmts = [], estilo) => {
+                    xl_cabecera(ws.addRow(cabeceras));
+                    if (filas.length === 0) {
+                        ws.addRow(['Sin datos en el día']).getCell(1).font = { italic: true, color: { argb: XL.mute } };
+                        return;
+                    }
+                    filas.forEach((f, i) => {
+                        const row = ws.addRow(f);
+                        fmts.forEach((fmt, c) => { if (fmt) row.getCell(c + 1).numFmt = fmt; });
+                        xl_lineaInferior(row);
+                        if (estilo) estilo(row, i);
+                    });
+                };
+
+                // Contexto
+                const meta = [
+                    ['Filtro de grupos', xl_filtroGrupos()],
+                    ['Activos del mapa', FILTRO_ACTIVOS ? `${FILTRO_ACTIVOS_N} seleccionados` : 'Todos'],
+                    ['Unidades afectadas', vehiculos.length],
+                    ['Unidades con actividad hoy', st.activas.size],
+                    ['GO sin comunicar', d.sinComunicar]
+                ];
+                if (st.pendientes) meta.push(['Aviso', 'Algunas geocercas seguían resolviéndose al generar el archivo']);
+                ws.addRow([]);
+                meta.forEach(m => {
+                    const row = ws.addRow(m);
+                    row.getCell(1).font = { bold: true, size: 10, color: { argb: XL.mute } };
+                    row.getCell(2).alignment = { horizontal: 'left' };
+                    ws.mergeCells(row.number, 2, row.number, COLS);
+                });
+
+                const suma = arr => arr.reduce((s, x) => s + x, 0);
+                seccion('Operativos finalizados');
+                tabla(['Indicador', 'Cantidad', 'Promedio', 'Total', '', 'Detalle'], [
+                    ['Cargas', d.nC, xl_dur(promedio(st.operativos["Carga"])), xl_dur(suma(st.operativos["Carga"]))],
+                    ['Descargas', d.nD, xl_dur(promedio(st.operativos["Descarga"])), xl_dur(suma(st.operativos["Descarga"]))],
+                    ['Carga/Descarga', d.nCD, xl_dur(promedio(st.operativos["Carga/Descarga"])), xl_dur(suma(st.operativos["Carga/Descarga"])), null,
+                        st.inferidos ? `${st.inferidos} mixtas inferidas como Carga o Descarga` : 'Mixtas sin inferir'],
+                    ['Carreteos', st.carreteos.length, xl_dur(promedio(st.carreteos.map(c => c.dur))), xl_dur(suma(st.carreteos.map(c => c.dur))), null,
+                        `${Math.round(d.kmTotal)} km carreteados` + (st.carreteos.length ? ` · prom. ${(d.kmTotal / st.carreteos.length).toFixed(1)} km` : '')],
+                    ['Esperas', st.esperas.length, xl_dur(promedio(st.esperas)), xl_dur(suma(st.esperas)), null, 'Visitas con espera (ENTER a STOP)']
+                ], [null, null, FMT_DUR, FMT_DUR]);
+
+                seccion(`Demoras y StandBy (StandBy = más de ${DEMORA_STANDBY_SEG / 3600} h)`);
+                const filaDem = (nombre, lista, dur) => [nombre, lista.length, xl_dur(promedio(dur)), xl_dur(d.maximo(dur)), xl_dur(suma(dur) || null),
+                    `${lista.filter(x => x.abierta).length} en curso`];
+                tabla(['Tipo', 'Cantidad', 'Promedio', 'Máximo', 'Total', 'Detalle'],
+                    [filaDem('Demora', st.demoras, d.durDem), filaDem('StandBy', st.standbys, d.durSb)],
+                    [null, null, FMT_DUR, FMT_DUR, FMT_DUR],
+                    (row, i) => { row.getCell(1).font = { bold: true, color: { argb: xl_argb(ESTADOS[i ? "StandBy" : "Demora"].color) } }; });
+
+                seccion('Estado actual de la flota');
+                tabla(['Estado', 'Unidades', 'Categoría'],
+                    d.filasEstado.map(f => [f.label, f.valor, (CATEGORIAS.find(c => c.id === ESTADOS[f.label].cat) || {}).label || '']),
+                    [], (row, i) => {
+                        const c = d.filasEstado[i].color;
+                        row.getCell(1).fill = xl_fill(xl_tinte(c));
+                        row.getCell(1).border = { left: { style: 'thick', color: { argb: xl_argb(c) } }, bottom: { style: 'hair', color: { argb: XL.linea } } };
+                    });
+
+                seccion('Operativos finalizados por hora');
+                const tipos = ["Carga", "Descarga", "Carga/Descarga"];
+                tabla(['Hora', ...tipos, 'Total'], Array.from({ length: 24 }, (_, h) => {
+                    const vals = tipos.map(t => st.porHora[t][h]);
+                    return [`${String(h).padStart(2, '0')}:00`, ...vals, suma(vals)];
+                }));
+
+                seccion('Geocercas con mayor espera promedio');
+                tabla(['Geocerca', 'Espera prom.', 'Visitas', 'Con espera', 'Operativo prom.'],
+                    d.filasEspera.map(f => [f.label, xl_dur(f.z.espera), f.z.n, f.z.conEspera, xl_dur(f.z.oper)]),
+                    [null, FMT_DUR, null, null, FMT_DUR]);
+
+                seccion('Geocercas más visitadas');
+                tabla(['Geocerca', 'Operativos', 'Operativo prom.', 'Espera prom.'],
+                    d.filasVisitas.map(f => [f.label, f.z.n, xl_dur(f.z.oper), xl_dur(f.z.espera)]),
+                    [null, null, FMT_DUR, FMT_DUR]);
+
+                seccion('Unidades con más tiempo en Demora');
+                tabla(['Unidad', 'Tiempo total', 'Demoras'], d.filasDemUnidad.map(f => [f.label, xl_dur(f.valor), f.n]), [null, FMT_DUR]);
+
+                seccion('Unidades con más tiempo en StandBy');
+                tabla(['Unidad', 'Tiempo total', 'StandBy'], d.filasSbUnidad.map(f => [f.label, xl_dur(f.valor), f.n]), [null, FMT_DUR]);
+
+                seccion('Carreteos en curso más largos');
+                tabla(['Unidad', 'Tiempo', 'Km', '', '', 'Estado'],
+                    d.filasCarreteo.map(f => [f.label, xl_dur(f.valor), f.v.km, null, null, etiquetaEstado(f.v)]),
+                    [null, FMT_DUR, '0.0']);
+
+                seccion('Visitas de control');
+                tabla(['Tipo', 'Visitas'], d.controles.map(c => [c, st.control[c] || 0]));
+                return ws;
+            }
+
+            function hojaUnidades(wb, ahora) {
+                const orden = Object.keys(ESTADOS);
+                const lista = filtrar(vehiculos).slice().sort((a, b) =>
+                    (orden.indexOf(a.estado) - orden.indexOf(b.estado)) || ((a.desde || 0) - (b.desde || 0)));
+                const ws = wb.addWorksheet('Unidades', {
+                    properties: { tabColor: { argb: XL.neon } },
+                    views: [{ state: 'frozen', xSplit: 1, ySplit: 4, showGridLines: false }]
+                });
+                const columnas = [
+                    ['Unidad', 22], ['Patente', 11], ['Estado', 28], ['Categoría', 11], ['Desde', 16], ['En el tramo', 11],
+                    ['Geocerca', 32], ['Espera', 9], ['Llegada estimada', 16], ['ETA', 18], ['Km', 8], ['Conductor', 26],
+                    ['Velocidad (km/h)', 10], ['Último dato', 16], ['Comunica', 10], ['Observaciones', 40]
+                ];
+                ws.columns = columnas.map(([, width]) => ({ width }));
+
+                const filtros = [`Grupos: ${xl_filtroGrupos()}`];
+                if (FILTRO_ACTIVOS) filtros.push(`${FILTRO_ACTIVOS_N} activos del mapa`);
+                if (currentFilter !== 'all') filtros.push(`Tramo: ${(CATEGORIAS.find(c => c.id === currentFilter) || {}).label || currentFilter}`);
+                if (currentSearch.trim()) filtros.push(`Búsqueda: "${currentSearch.trim()}"`);
+                xl_titulo(ws, `Estado de Unidades · ${lista.length} unidades`,
+                    `Generado ${formatHora(ahora)} · ${filtros.join(' · ')}`, columnas.length);
+                ws.addRow([]);
+                const cab = ws.addRow(columnas.map(([t]) => t));
+                cab.height = 28;
+                xl_cabecera(cab);
+                ws.autoFilter = { from: { row: 4, column: 1 }, to: { row: 4, column: columnas.length } };
+
+                lista.forEach(v => {
+                    const cfg = ESTADOS[v.estado] || ESTADOS["Sin clasificar"];
+                    const e = etaInfo(v);
+                    const obs = [];
+                    if (v.provisional) obs.push('Validando (menos de 20 min adentro)');
+                    if (v.inferido) obs.push('Zona mixta: tipo inferido por alternancia');
+                    if (v.communicates === false) {
+                        const hace = sinComunicarHace(v);
+                        obs.push(hace ? `GO sin comunicar hace ${hace}` : 'GO sin comunicar');
+                    }
+                    const row = ws.addRow([
+                        v.name, v.licensePlate, etiquetaEstado(v),
+                        (CATEGORIAS.find(c => c.id === cfg.cat) || {}).label || '',
+                        xl_fecha(v.desde), xl_dur(v.desde ? ahora - v.desde : null),
+                        v.zona || '', v.espera ? xl_dur(v.espera.hasta - v.espera.desde) : null,
+                        e ? xl_fecha(v.eta.llegada) : null, e ? e.corto : '',
+                        v.km, nombreConductor(v.driverId), v.speed,
+                        xl_fecha(v.lastData), v.communicates === false ? 'No' : (v.communicates ? 'Sí' : ''),
+                        obs.join(' · ')
+                    ]);
+                    xl_lineaInferior(row);
+                    [5, 9, 14].forEach(c => { row.getCell(c).numFmt = FMT_FECHA; });
+                    [6, 8].forEach(c => { row.getCell(c).numFmt = FMT_DUR; });
+                    row.getCell(11).numFmt = '0.0';
+                    row.getCell(1).font = { bold: true };
+                    const est = row.getCell(3);
+                    est.fill = xl_fill(xl_tinte(cfg.color));
+                    est.border = { left: { style: 'thick', color: { argb: xl_argb(cfg.color) } }, bottom: { style: 'hair', color: { argb: XL.linea } } };
+                    if (e && e.atrasado) row.getCell(10).font = { bold: true, color: { argb: XL.crit } };
+                    if (v.communicates === false) row.getCell(15).font = { bold: true, color: { argb: XL.crit } };
+                });
+                if (lista.length === 0) ws.addRow(['No hay vehículos con los filtros aplicados']).getCell(1).font = { italic: true, color: { argb: XL.mute } };
+                return ws;
+            }
+
+            function xl_descargar(buffer, nombre) {
+                const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = nombre;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+            }
+
+            let exportando = false;
+            async function exportarEstadoUnidades() {
+                const btn = elt.querySelector("#mon-xls-btn");
+                if (exportando) return;
+                exportando = true;
+                btn.disabled = true;
+                btn.classList.add('mon-btn-busy');
+                btn.innerHTML = btnHtml(ICO.refresh, 'Generando');
+                let ok = true;
+                try {
+                    const [ExcelJS, st] = await Promise.all([excel_cargarLib(), calcularDashboardResuelto()]);
+                    const ahora = Date.now();
+                    const wb = new ExcelJS.Workbook();
+                    wb.created = new Date(ahora);
+                    hojaResumen(wb, st, ahora);
+                    hojaUnidades(wb, ahora);
+                    const buffer = await wb.xlsx.writeBuffer();
+                    const iso = new Date(ahora - OFFSET_LOCAL_MS).toISOString();
+                    xl_descargar(buffer, `Estado de Unidades ${iso.slice(0, 10)} ${iso.slice(11, 13)}${iso.slice(14, 16)}.xlsx`);
+                    initLog("[XLS] Estado de Unidades descargado");
+                } catch (err) {
+                    ok = false;
+                    console.error("[XLS] No se pudo generar el Excel:", err);
+                    const statusEl = elt.querySelector("#mon-status");
+                    statusEl.textContent = `No se pudo generar el Excel: ${err.message}`;
+                    statusEl.classList.add("mon-error");
+                }
+                btn.innerHTML = ok ? btnHtml(ICO.ok, 'Descargado') : btnHtml(ICO.err, 'Error');
+                btn.classList.remove('mon-btn-busy');
+                btn.classList.add(ok ? 'mon-btn-ok' : 'mon-btn-err');
+                setTimeout(() => {
+                    btn.innerHTML = btnHtml(ICO.xls, 'Estado de Unidades');
+                    btn.classList.remove('mon-btn-ok', 'mon-btn-err');
+                    btn.disabled = false;
+                    exportando = false;
+                }, 2500);
             }
 
             function renderContadores(todos) {
@@ -1974,6 +2298,7 @@
                 });
                 elt.querySelector("#mon-dash-btn").addEventListener('click', toggleDashboard);
                 elt.querySelector("#mon-refresh").addEventListener('click', actualizarAhora);
+                elt.querySelector("#mon-xls-btn").addEventListener('click', exportarEstadoUnidades);
             }
 
             // Geotab descarta el <head>: los estilos se inyectan acá, acotados a #mon-root
@@ -2003,7 +2328,7 @@
                 /* Retícula sutil de fondo en el header */
                 #mon-root .mon-header { padding:14px 16px 12px; border-bottom:1px solid var(--line); background-color:var(--surface);
                     background-image:linear-gradient(rgba(37,71,123,.04) 1px, transparent 1px), linear-gradient(90deg, rgba(37,71,123,.04) 1px, transparent 1px); background-size:24px 24px; }
-                #mon-root .mon-title { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+                #mon-root .mon-title { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
                 #mon-root .mon-title h3 { display:flex; align-items:center; gap:8px; margin:0; font-size:15px; font-weight:700; color:var(--brand); letter-spacing:.06em; text-transform:uppercase; }
                 #mon-root .mon-title h3::before { content:''; width:3px; height:16px; background:var(--neon); box-shadow:0 0 8px var(--neon); }
                 #mon-root .mon-title-btns { display:flex; gap:6px; }
@@ -2015,8 +2340,8 @@
                 #mon-root .mon-btn-primary { background:var(--neon); border-color:var(--neon); color:#fff; clip-path:polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%); }
                 #mon-root .mon-btn-primary:hover:not(:disabled) { color:#fff; background:#0067b5; }
                 #mon-root .mon-btn-busy .mon-ico { animation:mon-spin 1s linear infinite; }
-                #mon-root .mon-btn-ok, #mon-root .mon-btn-ok:hover { background:var(--ok) !important; border-color:var(--ok) !important; }
-                #mon-root .mon-btn-err, #mon-root .mon-btn-err:hover { background:var(--crit) !important; border-color:var(--crit) !important; }
+                #mon-root .mon-btn-ok, #mon-root .mon-btn-ok:hover { background:var(--ok) !important; border-color:var(--ok) !important; color:#fff !important; }
+                #mon-root .mon-btn-err, #mon-root .mon-btn-err:hover { background:var(--crit) !important; border-color:var(--crit) !important; color:#fff !important; }
 
                 /* Feeds + toggle */
                 #mon-root .mon-subbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
@@ -2167,6 +2492,7 @@
                       <div class="mon-title">
                         <h3>Monitor Cesetti</h3>
                         <div class="mon-title-btns">
+                          <button id="mon-xls-btn" class="mon-btn" title="Descargar en Excel el resumen del día y el detalle por unidad (con los filtros activos)">${ICO.xls}<span>Estado de Unidades</span></button>
                           <button id="mon-dash-btn" class="mon-btn" title="Estadísticas del día">${ICO.dash}<span>Dashboard</span></button>
                           <button id="mon-refresh" class="mon-btn mon-btn-primary" title="Actualizar ahora">${ICO.refresh}<span>Actualizar</span></button>
                         </div>
