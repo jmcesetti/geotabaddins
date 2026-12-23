@@ -33,8 +33,9 @@
                          menú de los vehículos nativos, y opcionalmente una etiqueta junto a cada uno
         feeds            status.json del gist (cada 60s): estado de los feeds Geotab y SUPE
 
-        Carreteo con rumbo: última visita válida Carga -> "Camino a Descargar", Descarga ->
-        "Camino a Cargar" (mixta: por alternancia, sin "?"); otra geocerca -> "Carreteo"
+        Carreteo con rumbo: última Carga/Descarga válida Carga -> "Camino a Descargar", Descarga ->
+        "Camino a Cargar" (mixta: por alternancia, sin "?"; las visitas de control posteriores
+        no cambian el rumbo); sin referencia -> "Carreteo". Demora en viaje -> "Camino a ... - Demorado"
 
     "Vehículos afectados" = devices con al menos un evento SUPE en la ventana de
     LOOKBACK_HORAS (opcionalmente restringido a GRUPOS_AFECTADOS).
@@ -643,6 +644,20 @@
             return ref ? { llegada: salida + ref.dur, ref } : null;
         }
 
+        // Rumbo del viaje: última visita válida OPERATIVA (Carga/Descarga, mixtas por alternancia).
+        // Las de control y las geocercas no operativas intermedias se saltean: no cambian el rumbo.
+        // Devuelve { estado: "Camino a ...", tipo, idx } | null (sin referencia) | undefined (falta resolver zonas)
+        function rumboDelViaje(validas, visitas) {
+            for (let i = validas.length - 1; i >= 0; i--) {
+                const tipo = tipoOperativo(validas[i], visitas);
+                if (tipo === undefined) return undefined;
+                if (tipo === "Carga") return { estado: "Camino a Descargar", tipo, idx: i };
+                if (tipo === "Descarga") return { estado: "Camino a Cargar", tipo, idx: i };
+                if (tipo === "Carga/Descarga") return null;   // mixta sin memoria: las previas tampoco la tienen
+            }
+            return null;
+        }
+
         function calcularEstado(devId, evs) {
             const info = GTB_STATUSINFO[devId] || null;
             const ahora = Date.now();
@@ -668,8 +683,10 @@
             if (demora) {
                 const seg = (ahora - demora.af) / 1000;
                 const lugar = info ? zonaEnPunto(info.lat, info.lon) : null;
+                const rumbo = rumboDelViaje(visitas.filter(v => v.valida), visitas);
                 return Object.assign(base, {
                     estado: seg > DEMORA_STANDBY_SEG ? "StandBy" : "Demora",
+                    rumbo: rumbo ? rumbo.estado : null,
                     desde: demora.af,
                     zona: lugar ? lugar.name : null,
                     driverId: demora.driverId || base.driverId
@@ -721,17 +738,18 @@
                     const ultimaVisita = validas[validas.length - 1];
                     const zonaOrigen = ultimaVisita ? zonaDeEnter(ultimaVisita.enter) : null;
 
-                    // Rumbo: si la última visita válida fue Carga va a descargar, y viceversa.
-                    // Otra geocerca (control, sin resolver o mixta sin memoria): Carreteo genérico.
+                    // Rumbo: si la última Carga/Descarga fue Carga va a descargar, y viceversa
+                    // (las visitas de control posteriores no lo cambian). Sin referencia
+                    // (zona sin resolver o mixta sin memoria): Carreteo genérico.
                     let estado = "Carreteo";
                     let eta = null;
-                    if (ultimaVisita) {
-                        const tipo = tipoOperativo(ultimaVisita, visitas);
-                        if (tipo === "Carga") estado = "Camino a Descargar";
-                        else if (tipo === "Descarga") estado = "Camino a Cargar";
-                        if (tipo === "Carga" || tipo === "Descarga") {
-                            eta = estimarEta(validas, visitas, tipo, zonaOrigen, origen.af);
-                        }
+                    const rumbo = rumboDelViaje(validas, visitas);
+                    if (rumbo) {
+                        estado = rumbo.estado;
+                        // La ETA se mide desde la salida de la visita operativa, como sus referencias
+                        const op = validas[rumbo.idx];
+                        eta = estimarEta(validas.slice(0, rumbo.idx + 1), visitas, rumbo.tipo,
+                            zonaDeEnter(op.enter), op.exit.af);
                     }
                     const fuera = (ahora - origen.af) > CARRETEO_MAX_HORAS * 3600e3;
                     return Object.assign(base, {
@@ -785,7 +803,9 @@
                 return h > 0 ? `${h}h ${String(min % 60).padStart(2, '0')}m` : `${min}m`;
             }
 
-            const etiquetaEstado = v => v.estado + (v.inferido ? '?' : '');
+            const etiquetaEstado = v => v.estado === "Demora" && v.rumbo
+                ? `${v.rumbo} - Demorado`
+                : v.estado + (v.inferido ? '?' : '');
 
             // GO sin comunicar: tiempo desde el último dato recibido (null si comunica o no se sabe)
             const sinComunicarHace = v => v.communicates === false && v.lastData
